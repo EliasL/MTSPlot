@@ -95,7 +95,7 @@ def summarize(root, *, campaign=None):
     if campaign:
         # Share campaign parsing too; it validates complete settings and duplicates.
         from MTS_Management.campaign import campaign_entries
-        name, entries = campaign_entries(campaign)
+        name, entries = campaign_entries(campaign, allow_legacy_vtu=True)
         expected = {c.config_hash for c, _ in entries}
         unexpected = {r.config.config_hash for r in runs} - expected
         if unexpected or any(r.manifest["campaign"] != name for r in runs):

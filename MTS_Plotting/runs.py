@@ -6,6 +6,7 @@ from pathlib import Path
 
 from MTS_Management.config import Config
 from MTS_Management.data import read_macros
+from MTS_Management.run_records import read_run
 
 
 @dataclass(frozen=True)
@@ -18,11 +19,7 @@ class Run:
     @classmethod
     def read(cls, folder):
         folder = Path(folder).resolve()
-        config = Config.read(folder / "config.conf", expected_name=folder.name)
-        manifest = json.loads((folder / "manifest.json").read_text())
-        if (manifest["config_hash"] != config.config_hash or
-                manifest["settings"] != config.as_dict()):
-            raise ValueError(f"Manifest/configuration mismatch: {folder}")
+        config, manifest = read_run(folder, allow_legacy_vtu=True)
         path = folder / "termination.json"
         termination = json.loads(path.read_text())["termination"] if path.exists() else None
         return cls(folder, config, manifest, termination)

@@ -16,6 +16,7 @@ from .runs import Run
 
 LABELS = {
     "size": "System size L", "nrThreads": "Threads", "preconditioner": "Preconditioner",
+    "nrVTUFrames": "VTU frame count",
     "reconnectionMethod": "Reconnection", "seed": "Seed", "load": "Load",
     "avg_energy": "Mean energy density", "total_energy": "Total energy",
     "indentation_force": "Vertical indenter reaction force",
@@ -54,18 +55,22 @@ def plot_definition(path, run_manifests=None):
         if len(groups) != 1 or len(executables) != 1:
             raise ValueError("The selected runs must differ only by seed and use the same executable.")
     else:
-        name, entries = campaign_entries(path)
+        name, entries = campaign_entries(path, allow_legacy_vtu=True)
         configs = [config for config, _ in entries]
         runs = None
     square = all(c["rows"] == c["cols"] for c in configs)
     settings = {c.config_hash: parameters(c, square) for c in configs}
-    values = {k: sorted({s[k] for s in settings.values()}) for k in next(iter(settings.values()))}
+    common = set.intersection(*(set(s) for s in settings.values()))
+    values = {k: sorted({s[k] for s in settings.values()}) for k in next(iter(settings.values())) if k in common}
     varied = {k: v for k, v in values.items() if len(v) > 1}
     return name, settings, varied, runs
 
 
 def parameters(config, square):
     values = {k: config[k] for k in DEFAULTS}
+    saved = config.as_dict()
+    if "nrVTUFrames" in saved:
+        values["nrVTUFrames"] = saved["nrVTUFrames"]
     if square:
         values["size"] = values.pop("rows")
         values.pop("cols")

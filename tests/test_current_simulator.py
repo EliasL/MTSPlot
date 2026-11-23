@@ -14,7 +14,7 @@ from MTS_Management.runner import PACKAGE_ROOT
 from MTM_Math.energy import ContiEnergy
 
 SOURCE = PACKAGE_ROOT.parent / "MTS2D"
-EXE = Path(os.environ.get("MTS_TEST_BINARY", SOURCE / "build/MTS2D")).resolve()
+EXE = Path(os.environ.get("MTS_TEST_BINARY", SOURCE / "build/debug/MTS2D")).resolve()
 
 
 class CurrentEnergyTests(unittest.TestCase):

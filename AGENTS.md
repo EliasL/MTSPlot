@@ -15,7 +15,9 @@ actually encountered. Do not automate plot appearance checks.
 
 Use MTSManager's `MTS_Management.config.Config` for settings, names and hashes.
 Keep the dependency one way: MTSManager must not import MTSPlot.
-Do not import SimulationScripts or add legacy readers or aliases.
+Use `MTS_Management.run_records.read_run` for native run identity verification.
+Reuse manager interpretation of saved configurations. Keep dependencies
+independent of SimulationScripts.
 Raise errors for inconsistent identities, malformed tables and invalid timings.
 Prefer small reusable functions over plotting classes and wrappers.
 Use small individual vector PDFs with readable text and markers.
@@ -38,4 +40,3 @@ Follow [Element identity and transport](../AGENTS.md#element-identity-and-transp
 Track edge-flip histories by explicit element ID, or verified native cell order;
 do not discard a history because its reference-node triplet changes. Check
 uniqueness and coverage, and raise errors for unsupported identity mappings.
-This does not authorize adding legacy readers to this current-simulator project.
