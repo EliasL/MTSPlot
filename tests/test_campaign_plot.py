@@ -80,6 +80,20 @@ class CampaignPlotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different executables"):
             prepare(self.campaign, self.root, self.spec)
 
+    def test_named_extra_run_joins_the_campaign_plot_after_preview_is_cached(self):
+        _, previous = prepared_plot(self.campaign, self.root, self.spec)
+        config = Config(rows=2, cols=2, nrThreads=1, seed=2)
+        folder = self.root / config.folder_name("Extra")
+        folder.mkdir()
+        config.write(folder / "config.conf", "Extra")
+        (folder / "manifest.json").write_text(json.dumps({
+            "settings": config.as_dict(), "config_hash": config.config_hash,
+            "executable_sha256": "fixture", "campaign": "Example"}))
+        (folder / "macroData.csv").write_text("load,avg_energy\n0,0\n1,4\n2,8\n")
+        _, updated = prepared_plot(self.campaign, self.root, self.spec)
+        self.assertEqual(previous["series"][0]["seed_ids"], [0, 1])
+        self.assertEqual(updated["series"][0]["seed_ids"], [0, 1, 2])
+
     def test_preview_cache_tracks_source_changes_and_log_axes_reject_nonpositive_data(self):
         spec = self.spec | {"seed": 0}
         _, result = prepared_plot(self.campaign, self.root, spec)

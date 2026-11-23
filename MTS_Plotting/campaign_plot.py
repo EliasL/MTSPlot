@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from MTS_Management.campaign import campaign_entries
+from MTS_Management.campaign import campaign_identity, campaign_member, saved_campaign_entries
 from MTS_Management.config import DEFAULTS
 from MTS_Management.data import macro_reader, seed_group_fields
 from MTS_Management.files import file_digest
@@ -16,7 +16,7 @@ from .runs import Run
 
 LABELS = {
     "size": "System size L", "nrThreads": "Threads", "preconditioner": "Preconditioner",
-    "nrVTUFrames": "VTU frame count",
+    "vtuFilesPerUnitLoad": "VTU files per unit load",
     "reconnectionMethod": "Reconnection", "seed": "Seed", "load": "Load",
     "avg_energy": "Mean energy density", "total_energy": "Total energy",
     "indentation_force": "Vertical indenter reaction force",
@@ -34,7 +34,7 @@ COMMON_Y = ["avg_sigma12", "indentation_force", "avg_energy", "total_energy", "a
 APPEARANCE = {"ncols", "legend_loc", "legend_style", "legend_aliases", "xlim", "ylim", "xscale", "yscale", "show_all", "xlabel", "ylabel"}
 
 
-def plot_definition(path, run_manifests=None):
+def plot_definition(path, run_manifests=None, *, root=None):
     if run_manifests is not None:
         anchor = Path(path)
         if anchor.name not in run_manifests:
@@ -55,32 +55,44 @@ def plot_definition(path, run_manifests=None):
         if len(groups) != 1 or len(executables) != 1:
             raise ValueError("The selected runs must differ only by seed and use the same executable.")
     else:
-        name, entries = campaign_entries(path, allow_legacy_vtu=True)
+        name, entries = saved_campaign_entries(path)
         configs = [config for config, _ in entries]
+        if root:
+            hashes = {config.config_hash for config in configs}
+            for folder, manifest in matching_manifests(root, hashes, name).items():
+                if manifest["config_hash"] not in hashes:
+                    configs.append(Run.read(folder).config)
         runs = None
     square = all(c["rows"] == c["cols"] for c in configs)
     settings = {c.config_hash: parameters(c, square) for c in configs}
-    common = set.intersection(*(set(s) for s in settings.values()))
-    values = {k: sorted({s[k] for s in settings.values()}) for k in next(iter(settings.values())) if k in common}
+    values = {k: sorted({s[k] for s in settings.values()}) for k in next(iter(settings.values()))}
     varied = {k: v for k, v in values.items() if len(v) > 1}
     return name, settings, varied, runs
 
 
 def parameters(config, square):
     values = {k: config[k] for k in DEFAULTS}
-    saved = config.as_dict()
-    if "nrVTUFrames" in saved:
-        values["nrVTUFrames"] = saved["nrVTUFrames"]
     if square:
         values["size"] = values.pop("rows")
         values.pop("cols")
     return values
 
 
-def matching_folders(root, hashes):
+def matching_manifests(root, hashes, campaign=None):
     root = Path(root)
-    manifests = [root / "manifest.json"] if (root / "manifest.json").exists() else sorted(root.glob("*/manifest.json"))
-    return [p.parent for p in manifests if json.loads(p.read_text())["config_hash"] in hashes]
+    paths = [root / "manifest.json"] if (root / "manifest.json").exists() else sorted(root.glob("*/manifest.json"))
+    matches = {}
+    for path in paths:
+        manifest = json.loads(path.read_text())
+        if campaign_member(manifest, campaign, hashes):
+            matches[path.parent] = manifest
+    return matches
+
+
+def matching_folders(root, hashes, *, campaign=None, seed=None):
+    matches = matching_manifests(root, hashes, campaign)
+    return [folder for folder, manifest in matches.items()
+            if seed is None or manifest["settings"]["seed"] == seed]
 
 
 def number(value, key):
@@ -131,17 +143,18 @@ def describe(campaign, sources, root=None, *, run_manifests=None):
     if run_manifests is None and Path(campaign).suffix.lower() == ".csv":
         return describe_csv(Path(campaign))
     from .benchmark import METRICS
-    name, expected, varied, selected_runs = plot_definition(campaign, run_manifests)
-    monitor = selected_runs is not None
+    monitor = run_manifests is not None
     if monitor:
         root, collections = str(campaign), []
-        folders = [run.folder for run in selected_runs.values()]
     else:
-        collections = [{"path": str(Path(p).resolve()), "runs": len(matching_folders(p, expected))}
+        name, planned = campaign_identity(campaign)
+        collections = [{"path": str(Path(p).resolve()), "runs": len(matching_folders(p, planned, campaign=name))}
                        for p in dict.fromkeys(map(str, sources)) if Path(p).is_dir()]
         collections = sorted((c for c in collections if c["runs"]), key=lambda c: (-c["runs"], c["path"]))
         root = str(Path(root).expanduser().resolve()) if root else (collections[0]["path"] if collections else "")
-        folders = matching_folders(root, expected) if root else []
+    name, expected, varied, selected_runs = plot_definition(campaign, run_manifests, root=root)
+    folders = ([run.folder for run in selected_runs.values()] if monitor else
+               matching_folders(root, expected) if root else [])
     available, headers = set(), set()
     populated = 0
     for folder in folders:
@@ -250,7 +263,7 @@ def prepare(campaign, root, spec, schema=None):
         warnings = ["The simulation has no termination record. The CSV contains partial data."] if partial_macro_csv(path) else []
         return {"mode": "curve", "series": [dict(color=None, gradient=None, x=x, mean=y, sd=None)],
                 "warnings": warnings, "runs": 1, "expected": 1}
-    _, expected, varied, selected_runs = plot_definition(campaign, run_manifests)
+    _, expected, varied, selected_runs = plot_definition(campaign, run_manifests, root=root)
     monitor = selected_runs is not None
     fixed = spec.get("fixed", {})
     slots = {spec["x"], spec.get("color"), spec.get("gradient")}
@@ -349,10 +362,14 @@ def prepared_plot(campaign, root, spec):
     if run_manifests is None and campaign.suffix.lower() == ".csv":
         paths = [campaign, campaign.with_name("manifest.json"), campaign.with_name("termination.json")]
     else:
-        _, expected, _, selected_runs = plot_definition(campaign, run_manifests)
-        paths = [] if selected_runs is not None else [campaign, campaign.with_name("metadata.json")]
-        folders = ([run.folder for run in selected_runs.values()] if selected_runs is not None else
-                   matching_folders(root, expected))
+        if run_manifests is not None:
+            _, _, _, selected_runs = plot_definition(campaign, run_manifests)
+            paths = []
+            folders = [run.folder for run in selected_runs.values()]
+        else:
+            name, planned = campaign_identity(campaign)
+            paths = [campaign, campaign.with_name("metadata.json")]
+            folders = matching_folders(root, planned, campaign=name)
         paths += [folder / name for folder in folders
                   for name in ("config.conf", "manifest.json", "macroData.csv", "termination.json")]
     stamps = tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) if p.exists() else (str(p), None, None) for p in paths)

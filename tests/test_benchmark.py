@@ -6,6 +6,7 @@ import unittest
 
 from MTS_Management.config import Config
 from MTS_Plotting.benchmark import plot_benchmark, summarize, timing_summary
+from MTS_Plotting.campaign_plot import prepare
 from MTS_Plotting.runs import Run
 
 
@@ -23,13 +24,13 @@ class BenchmarkTests(unittest.TestCase):
         (folder / "manifest.json").write_text(json.dumps(dict(
             settings=config.as_dict(), config_hash=config.config_hash,
             executable_sha256="fixture", campaign="Test")))
-        rows = [dict(load=".15", completed_steps=0, plastic_steps=0, elastic_steps=0,
+        rows = [dict(load=".15", load_step=1, completed_steps=0, plastic_steps=0, elastic_steps=0,
                      step_class="initialization", minimization_time="2s",
                      tangent_preparation_time_s=0, run_time="3s"),
-                dict(load=".15001", completed_steps=1, plastic_steps=0, elastic_steps=1,
+                dict(load=".15001", load_step=2, completed_steps=1, plastic_steps=0, elastic_steps=1,
                      step_class="elastic", minimization_time="5s",
                      tangent_preparation_time_s=1, run_time="6s"),
-                dict(load=".15002", completed_steps=2, plastic_steps=1, elastic_steps=1,
+                dict(load=".15002", load_step=3, completed_steps=2, plastic_steps=1, elastic_steps=1,
                      step_class="plastic", minimization_time="12s",
                      tangent_preparation_time_s=1, run_time="14s")]
         with (folder / "macroData.csv").open("w", newline="") as stream:
@@ -64,6 +65,27 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cumulative"):
             timing_summary(run)
 
+    def test_failed_step_diagnostic_rows_do_not_interrupt_campaign_timings(self):
+        finished = self.run_fixture(nrThreads=1)
+        partial = self.run_fixture(finished=False, nrThreads=2)
+        path = partial.folder / "macroData.csv"
+        with path.open("a") as stream:
+            stream.write(".15003,4,2,1,1,plastic,17s,2,21s\n"
+                         ".15003,4,2,1,1,plastic,23s,3,27s\n")
+        summary = timing_summary(partial)
+        self.assertEqual((summary["completed_steps"], summary["total_runtime_s"]), (2, 14))
+        self.assertFalse(summary["eligible"])
+        campaign = self.root / "simulations.json"
+        campaign.write_text(json.dumps({"name": "Test", "runs": [
+            {"label": "Run", "settings": run.config.as_dict()} for run in (finished, partial)]}))
+        result = prepare(campaign, self.root, {"x": "nrThreads", "y": "elastic_minimization_s"})
+        self.assertEqual([(item["x"], item["mean"]) for item in result["series"]], [(1, 3)])
+        self.assertTrue(any("1 local runs were excluded" in warning for warning in result["warnings"]))
+
+        path.write_text(path.read_text().replace(".15003,4,2", ".15003,5,2"))
+        with self.assertRaisesRegex(ValueError, "contiguous steps"):
+            timing_summary(partial)
+
     def test_campaign_missing_and_foreign_data(self):
         run = self.run_fixture()
         config2 = Config(**(run.config.as_dict() | {"seed": 1}))
@@ -73,7 +95,9 @@ class BenchmarkTests(unittest.TestCase):
             dict(label="Run1", settings=config2.as_dict())])))
         _, audit = summarize(self.root, campaign=campaign)
         self.assertEqual(audit["missing"], 1)
-        self.run_fixture(seed=2)
+        extra = self.run_fixture(seed=2)
+        manifest = extra.folder / "manifest.json"
+        manifest.write_text(json.dumps(extra.manifest | {"campaign": "Other"}))
         with self.assertRaisesRegex(ValueError, "outside"):
             summarize(self.root, campaign=campaign)
 

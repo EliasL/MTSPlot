@@ -116,7 +116,8 @@ speedup or scaling conclusions.
 Elastic and plastic step timings come from differences in the cumulative
 minimization counter, excluding initialization. Tangent preparation is already
 included in minimization time. Total runtime also includes initialization and the
-loading history needed to reach the sample target.
+loading history needed to reach the sample target. For partial runs, timing
+summaries end at the last accepted step before any trailing crash diagnostics.
 
 ## Example: an overview of a performance campaign
 

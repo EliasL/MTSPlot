@@ -4,12 +4,13 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
-import re
 import statistics
 from datetime import datetime, timezone
 
 from matplotlib import pyplot as plt
 import matplotlib as mpl
+
+from MTS_Management.data import duration_seconds as seconds
 
 from .runs import discover
 from .style import STYLE, figure
@@ -21,18 +22,6 @@ METRICS = {
     "tangent_preparation_s": "Tangent preparation (s)",
     "total_runtime_s": "Total runtime (s)",
 }
-
-
-def seconds(value):
-    """Parse the simulator's d/h/m/s duration strings, without guessing formats."""
-    tokens = value.split()
-    if not tokens or any(not re.fullmatch(r"\d+(?:\.\d+)?[dhms]", t) for t in tokens):
-        raise ValueError(f"Invalid simulator duration: {value!r}")
-    units = [t[-1] for t in tokens]
-    if len(set(units)) != len(units) or units != sorted(units, key="dhms".index):
-        raise ValueError(f"Invalid duration unit order: {value!r}")
-    return sum(float(t[:-1]) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[t[-1]]
-               for t in tokens)
 
 
 def timing_summary(run):
@@ -58,6 +47,19 @@ def timing_summary(run):
             raise ValueError(f"Terminated run has an empty macro table: {run.folder}")
         return result
     steps = [int(row["completed_steps"]) for row in rows]
+    if term is None:
+        # Failed minimization attempts can record the next load step before
+        # the simulator advances any accepted-step counters.
+        end = len(steps)
+        while end > 1 and steps[end - 2] == steps[-1]:
+            end -= 1
+        accepted = rows[end - 1]
+        if end < len(steps) and accepted.get("load_step") is not None:
+            attempt = str(int(accepted["load_step"]) + 1)
+            if all(row["load_step"] == attempt
+                   and all(row[key] == accepted[key] for key in ("plastic_steps", "elastic_steps"))
+                   for row in rows[end:]):
+                rows, steps = rows[:end], steps[:end]
     if steps != list(range(len(rows))):
         raise ValueError(f"Expected initialization followed by contiguous steps: {run.folder}")
     times = [seconds(row["minimization_time"]) for row in rows]
@@ -94,11 +96,10 @@ def summarize(root, *, campaign=None):
     expected = None
     if campaign:
         # Share campaign parsing too; it validates complete settings and duplicates.
-        from MTS_Management.campaign import campaign_entries
-        name, entries = campaign_entries(campaign, allow_legacy_vtu=True)
+        from MTS_Management.campaign import campaign_member, saved_campaign_entries
+        name, entries = saved_campaign_entries(campaign)
         expected = {c.config_hash for c, _ in entries}
-        unexpected = {r.config.config_hash for r in runs} - expected
-        if unexpected or any(r.manifest["campaign"] != name for r in runs):
+        if any(not campaign_member(run.manifest, name, expected) for run in runs):
             raise ValueError("Data root contains runs outside the requested campaign")
     summaries = [timing_summary(run) for run in runs]
     eligible = [run for run, row in zip(runs, summaries) if row["eligible"]]

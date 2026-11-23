@@ -19,7 +19,7 @@ class Run:
     @classmethod
     def read(cls, folder):
         folder = Path(folder).resolve()
-        config, manifest = read_run(folder, allow_legacy_vtu=True)
+        config, manifest = read_run(folder)
         path = folder / "termination.json"
         termination = json.loads(path.read_text())["termination"] if path.exists() else None
         return cls(folder, config, manifest, termination)
