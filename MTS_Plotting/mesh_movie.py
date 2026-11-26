@@ -106,27 +106,21 @@ def read_frame(folder, frame, kind, matrix, config, *, stress_component="12", vt
     elif kind == "disk":
         values = poincare_coordinates(mesh.matrix(matrix))
     elif kind == "lattice_angle":
-        lattice_fields = ("lattice_G11", "lattice_G12", "lattice_G22")
+        # The exported G fields describe the current mesh edges.
         strain_fields = ("C11", "C12", "C22")
         available = set(mesh.mesh.cell_data)
-        saved_lattice_fields = available.intersection(lattice_fields)
-        if saved_lattice_fields:
-            if len(saved_lattice_fields) != len(lattice_fields):
-                raise ValueError(f"Incomplete reduced lattice metric in {frame['name']}.")
-            metric = tuple(mesh.field(field) for field in lattice_fields)
-        elif available.issuperset(strain_fields):
-            reduction_fields = ("m11", "m12", "m21", "m22")
-            reduction = mesh.matrix("m") if available.issuperset(reduction_fields) else None
-            if reduction is not None:
-                a, b, c, d = reduction.reshape(-1, 4).T
-                if not np.all(reduction == np.rint(reduction)) or not np.all(np.abs(a * d - b * c) == 1):
-                    raise ValueError(f"Invalid lattice reduction matrix in {frame['name']}.")
-            metric = reduced_lattice_metric_from_strain(
-                *(mesh.field(field) for field in strain_fields), energy_function=config["energyFunction"],
-                reduction=reduction)
-        else:
-            raise ExpectedError(f"{frame['name']} lacks the lattice metric and strain tensor. "
-                                "Select full-field VTU snapshots with lattice_G or C components.")
+        if not available.issuperset(strain_fields):
+            raise ExpectedError(f"{frame['name']} lacks the strain tensor. "
+                                "Select full-field VTU snapshots with C11, C12 and C22.")
+        reduction_fields = ("m11", "m12", "m21", "m22")
+        reduction = mesh.matrix("m") if available.issuperset(reduction_fields) else None
+        if reduction is not None:
+            a, b, c, d = reduction.reshape(-1, 4).T
+            if not np.all(reduction == np.rint(reduction)) or not np.all(np.abs(a * d - b * c) == 1):
+                raise ValueError(f"Invalid lattice reduction matrix in {frame['name']}.")
+        metric = reduced_lattice_metric_from_strain(
+            *(mesh.field(field) for field in strain_fields), energy_function=config["energyFunction"],
+            reduction=reduction)
         values = reduced_lattice_angles(*metric)[:, None]
     elif kind == "vtu":
         association, name, component = vtu_field

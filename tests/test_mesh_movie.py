@@ -46,12 +46,6 @@ class MeshMovieTests(unittest.TestCase):
             _, _, _, values = read_frame(folder, frame, "lattice_angle", "T", {"energyFunction": "contiTriangular"})
             np.testing.assert_allclose(values[:, 0], [60., 60.], atol=1e-12)
 
-            mesh.cell_data.update({"lattice_G11": [np.array([1., 4.])], "lattice_G12": [np.array([0., 2.])],
-                                   "lattice_G22": [np.array([1., 4.])]})
-            mesh.write(path)
-            _, _, _, values = read_frame(folder, frame, "lattice_angle", "T", config)
-            np.testing.assert_allclose(values[:, 0], [90., 60.], atol=1e-12)
-
     def test_vtu_fields_keep_association_and_vector_component(self):
         import meshio
         from MTS_Management.data import vtu_fields
