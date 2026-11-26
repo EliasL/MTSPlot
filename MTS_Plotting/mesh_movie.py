@@ -17,17 +17,22 @@ import sys
 
 import numpy as np
 
+from MTS_Management.config import TRIANGULAR_REFERENCE_POTENTIALS
 from MTS_Management.data import MESH_SNAPSHOT, macro_reader, mesh_snapshots, read_vtu
 from MTS_Management.errors import EXPECTED_ERROR_EXIT, EXPECTED_ERROR_FORMAT, ExpectedError
 
 from .dislocations import DEFAULT_BOND_TOLERANCE, delaunay_dislocations, dislocation_candidates, dislocation_segments
 from .mesh_geometry import (integer_shears, periodic_basis, poincare_coordinates,
-                            reference_cell, visible_periodic_images)
+                            reduced_lattice_angles, reduced_lattice_metric_from_strain, reference_cell,
+                            visible_periodic_images)
 from .render_capacity import automatic_workers, peak_memory
 from .runs import Run
 
 MATRICES = ("T", "T_p", "F", "F_E", "F_P")
 STRESS_COMPONENTS = {"11": "xx", "12": "xy", "22": "yy"}
+SIGNED_FIELDS = {"matrix", "shear", "stress", "vtu"}
+COLOURED_FIELDS = SIGNED_FIELDS | {"energy", "lattice_angle"}
+LATTICE_ANGLE_RANGE = (60., 90.)
 HEATMAPS = ("inferno", "viridis", "magma", "coolwarm")
 VIDEO_DPI = (100, 200, 300)
 NODE_COLOURS = {"Fixed": "#2a3857", "Free": "#d24646", "Displaced": "#d69220"}
@@ -78,10 +83,11 @@ def encoder_path(preferred=None):
     return path
 
 
-def read_frame(folder, frame, kind, matrix, config, *, stress_component="12"):
+def read_frame(folder, frame, kind, matrix, config, *, stress_component="12", vtu_field=None):
     mesh = read_vtu(folder / "data" / frame["name"])
     points = np.asarray(mesh.mesh.points[:, :2], dtype=float)
-    triangles = points[mesh.cells]
+    cells = mesh.cells
+    triangles = points[cells]
     if not len(triangles) or not np.all(np.isfinite(triangles)):
         raise ValueError(f"Invalid mesh coordinates in {frame['name']}.")
     if kind == "energy":
@@ -99,6 +105,47 @@ def read_frame(folder, frame, kind, matrix, config, *, stress_component="12"):
         values = mesh.matrix(matrix).reshape(-1, 4)
     elif kind == "disk":
         values = poincare_coordinates(mesh.matrix(matrix))
+    elif kind == "lattice_angle":
+        lattice_fields = ("lattice_G11", "lattice_G12", "lattice_G22")
+        strain_fields = ("C11", "C12", "C22")
+        available = set(mesh.mesh.cell_data)
+        saved_lattice_fields = available.intersection(lattice_fields)
+        if saved_lattice_fields:
+            if len(saved_lattice_fields) != len(lattice_fields):
+                raise ValueError(f"Incomplete reduced lattice metric in {frame['name']}.")
+            metric = tuple(mesh.field(field) for field in lattice_fields)
+        elif available.issuperset(strain_fields):
+            reduction_fields = ("m11", "m12", "m21", "m22")
+            reduction = mesh.matrix("m") if available.issuperset(reduction_fields) else None
+            if reduction is not None:
+                a, b, c, d = reduction.reshape(-1, 4).T
+                if not np.all(reduction == np.rint(reduction)) or not np.all(np.abs(a * d - b * c) == 1):
+                    raise ValueError(f"Invalid lattice reduction matrix in {frame['name']}.")
+            metric = reduced_lattice_metric_from_strain(
+                *(mesh.field(field) for field in strain_fields), energy_function=config["energyFunction"],
+                reduction=reduction)
+        else:
+            raise ExpectedError(f"{frame['name']} lacks the lattice metric and strain tensor. "
+                                "Select full-field VTU snapshots with lattice_G or C components.")
+        values = reduced_lattice_angles(*metric)[:, None]
+    elif kind == "vtu":
+        association, name, component = vtu_field
+        point_field = association == "point"
+        fields = mesh.mesh.point_data if point_field else mesh.mesh.cell_data
+        count = len(points) if point_field else len(cells)
+        if name not in fields:
+            raise ExpectedError(f"{frame['name']} lacks the {association} field {name!r}. Choose a field saved in the frames being animated.")
+        data = np.asarray(fields[name] if point_field else np.concatenate(fields[name]))
+        if data.ndim == 1:
+            data = data[:, None]
+        if data.ndim != 2 or data.shape[0] != count:
+            raise ValueError(f"Invalid {association} field {name!r} in {frame['name']}.")
+        if (component is None and data.shape[1] != 1) or (component is not None and component >= data.shape[1]):
+            raise ExpectedError(f"{frame['name']} lacks the selected component of {name!r}. Choose an available field.")
+        values = data[:, 0 if component is None else component]
+        if point_field:
+            values = values[cells].mean(axis=1)
+        values = values[:, None]
     else:
         values = None
     if values is not None and (values.shape[0] != len(triangles) or not np.all(np.isfinite(values))):
@@ -127,10 +174,13 @@ def node_classes(point_data):
 
 def frame_labels(frame, index, mesh, areas):
     energy = mesh.field("energy_field")
-    stress = np.average(mesh.field("sigma12"), weights=areas)
+    stress = ""
+    if "sigma12" in mesh.mesh.cell_data:
+        value = np.average(mesh.field("sigma12"), weights=areas)
+        stress = rf"$\langle\sigma_{{12}}\rangle$: {value:.3f}"
     plastic = int(MESH_SNAPSHOT.fullmatch(frame["name"])["plastic"])
     return [rf"$\gamma$: {frame['load']:.5f}", rf"$E$: {energy.sum():.4g}",
-            rf"$\langle E_i \rangle$: {energy.mean():.3e}", rf"$\langle\sigma_{{12}}\rangle$: {stress:.3f}",
+            rf"$\langle E_i \rangle$: {energy.mean():.3e}", stress,
             rf"$N_p$: {plastic}", f"Step: {frame['step']}", f"f: {index + 1}"]
 
 
@@ -169,14 +219,39 @@ def opacity_values(positions, opacity, curve):
     return np.interp(positions, points[:, 0], points[:, 1])
 
 
-def energy_limits(minimum, maximum, lower_limit, upper_limit):
-    lower = min(0., minimum) if lower_limit is None else lower_limit
-    upper = maximum if upper_limit is None else upper_limit
-    if upper_limit is None and upper <= lower and (lower_limit is None or lower == 0):
-        upper = lower + 1.
+def colour_limit_options(spec):
+    kind = spec["kind"]
+    limit = spec.get("limit")
+    lower_limit = spec.get("energy_min", 0.) if kind == "energy" else spec.get("colour_min")
+    if kind == "lattice_angle":
+        lower_limit = LATTICE_ANGLE_RANGE[0] if lower_limit is None else lower_limit
+        limit = LATTICE_ANGLE_RANGE[1] if limit is None else limit
+    return dict(kind=kind, limit=limit, lower_limit=lower_limit,
+                symmetric=spec.get("symmetric", kind in SIGNED_FIELDS))
+
+
+def animation_colour_range(minimum, maximum, *, kind, lower_limit, limit, symmetric):
+    if symmetric:
+        magnitude = (max(abs(minimum), abs(maximum)) or 1.) if limit is None else limit
+        if not np.isfinite(magnitude) or magnitude <= 0:
+            raise ExpectedError("Set a positive, finite symmetric colour limit.")
+        lower, upper = -magnitude, magnitude
+    else:
+        lower = minimum if lower_limit is None else lower_limit
+        upper = maximum if limit is None else limit
+        if kind == "energy":
+            if lower_limit is None:
+                lower = min(0., minimum)
+            if limit is None and upper <= lower and (lower_limit is None or lower == 0):
+                upper = lower + 1.
+        elif lower_limit is None and limit is None and lower == upper:
+            padding = abs(lower) * .01 or 1.
+            lower, upper = lower - padding, upper + padding
     if not np.isfinite(lower) or not np.isfinite(upper) or upper <= lower:
-        raise ExpectedError("Choose an upper energy limit greater than the lower limit.")
-    return lower, upper
+        raise ExpectedError("Set finite colour limits with the upper limit greater than the lower limit.")
+    if kind == "shear":
+        return math.floor(lower), math.ceil(upper)
+    return float(lower), float(upper)
 
 
 def csv_display_limits(folder, frames, *, bounds_needed, energy_max_needed):
@@ -233,16 +308,20 @@ def tiled_display(config, kind, tiling):
     return kind != "disk" and (tiling == "tile" or (tiling == "auto" and config["boundary"] == "periodic"))
 
 
-def display_limit_sources(folder, frames, *, kind, tiled, limit, lower_limit, range_from_last_frame=False):
+def display_limit_sources(folder, frames, *, kind, tiled, limit, lower_limit,
+                          symmetric=None, range_from_last_frame=False):
+    if symmetric is None:
+        symmetric = kind in SIGNED_FIELDS
     bounds_needed = kind != "disk" and not tiled
-    energy_max_needed = kind == "energy" and limit is None
+    coloured = kind in COLOURED_FIELDS
+    energy_max_needed = kind == "energy" and not symmetric and limit is None
     bounds, maximum = csv_display_limits(folder, frames, bounds_needed=bounds_needed,
                                         energy_max_needed=energy_max_needed and not range_from_last_frame)
     return bounds, maximum, (
         bounds_needed and bounds is None,
-        kind == "energy" and lower_limit is None,
-        energy_max_needed and maximum is None,
-        kind in {"matrix", "shear", "stress"} and limit is None,
+        coloured and not symmetric and lower_limit is None,
+        coloured and not symmetric and limit is None and maximum is None,
+        coloured and symmetric and limit is None,
     )
 
 
@@ -258,11 +337,11 @@ def display_scan_frames(frames, scans, *, range_from_last_frame):
 
 
 def frame_renderer(*, folder, config, kind, matrix, cell, bounds, tiled, coloured_mesh,
-                   with_nodes, with_edges, node_scale, node_colours, cmap, magnitude,
+                   with_nodes, with_edges, node_scale, node_colours, cmap, colour_range,
                    dpi, show_legend, legend_scale, colourbar_position, colourbar_length,
                    show_border, show_title, title_size,
                    defect_lattice, defect_method, bond_tolerance, dislocation_scale, dislocation_width,
-                   energy_range, opacity, opacity_curve, stress_component):
+                   opacity, opacity_curve, stress_component, vtu_field):
     from matplotlib import colormaps
     from matplotlib import pyplot as plt
     from matplotlib.collections import LineCollection, PolyCollection
@@ -296,19 +375,22 @@ def frame_renderer(*, folder, config, kind, matrix, cell, bounds, tiled, coloure
             background = np.full(x.shape, np.nan)
             background[mask] = ContiEnergy.energy_from_C_components(
                 (1 + r2[mask] + 2 * x[mask]) / d, (1 + r2[mask] - 2 * x[mask]) / d,
-                2 * y[mask] / d, K=config["bulkModulus"])
+                2 * y[mask] / d, beta=config["conti_beta"] or -0.25,
+                K=config["conti_kappa"] or config["bulkModulus"])
             ax.contour(x, y, background, levels=(.01, .03, .06, .1), colors=".78", linewidths=.55)
         artist = ax.scatter([], [], s=2, linewidths=0, color="#23608e", alpha=.3)
     elif coloured_mesh:
-        norm = Normalize(*energy_range) if kind == "energy" else Normalize(-magnitude, magnitude)
+        norm = Normalize(*colour_range)
         if opacity_curve is not None or opacity != 1:
             positions = np.linspace(0, 1, 1024)
             colours = colormaps[cmap](positions)
             colours[:, 3] = opacity_values(positions, opacity, opacity_curve)
             cmap = ListedColormap(colours)
         if kind == "shear":
-            step = max(1, int(np.ceil(magnitude / 63)))
-            norm = BoundaryNorm(np.arange(-magnitude - .5, magnitude + step + .5, step), 256)
+            lower, upper = colour_range
+            step = max(1, math.ceil((upper - lower) / 126))
+            edges = np.arange(lower - .5, upper + .5, step)
+            norm = BoundaryNorm(np.r_[edges, upper + .5], 256)
         for ax in axes:
             collection = PolyCollection([], cmap=cmap, norm=norm, edgecolors="none", antialiaseds=False)
             ax.add_collection(collection)
@@ -318,8 +400,15 @@ def frame_renderer(*, folder, config, kind, matrix, cell, bounds, tiled, coloure
             for ax, collection, direction in zip(axes, artists, ("h", "v"), strict=True):
                 colourbars.append(fig.colorbar(collection, ax=ax, label=rf"$n_{direction}$", **bar_layout))
         elif show_legend:
-            label = {"energy": r"$E_i$", "stress": rf"$\sigma_{{{STRESS_COMPONENTS[stress_component]}}}$"}.get(
-                kind, rf"$({matrix})_{{ij}}$")
+            label = {"energy": r"$E_i$", "stress": rf"$\sigma_{{{STRESS_COMPONENTS[stress_component]}}}$",
+                     "lattice_angle": "Reduced lattice angle (°)"}.get(kind, rf"$({matrix})_{{ij}}$")
+            if kind == "vtu":
+                association, name, component = vtu_field
+                label = name.replace("$", r"\$")
+                if component is not None:
+                    label += f" [{component + 1}]"
+                if association == "point":
+                    label += " (vertex mean)"
             colourbars.append(fig.colorbar(artists[0], ax=axes.tolist(), label=label, **bar_layout))
     edge_artists, node_artists, defect_artists = [], [], []
     node_radius = 3 / 7 * node_scale if with_nodes else 0.
@@ -364,7 +453,7 @@ def frame_renderer(*, folder, config, kind, matrix, cell, bounds, tiled, coloure
 
     def draw(index, frame):
         mesh, points, polygons, values = read_frame(folder, frame, kind, matrix, config,
-                                                    stress_component=stress_component)
+                                                    stress_component=stress_component, vtu_field=vtu_field)
         areas = triangle_area(polygons)
         if header:
             for text, label in zip(header, frame_labels(frame, index, mesh, areas), strict=True):
@@ -484,14 +573,21 @@ def render(folder, output, spec, frames=None):
     run = Run.read(folder)
     folder = run.folder
     config = {key: run.config[key] for key in ("rows", "cols", "boundary", "energyFunction",
-                                               "bulkModulus", "reconnectionMethod", "deformation")}
+                                               "bulkModulus", "conti_beta", "conti_kappa",
+                                               "reconnectionMethod", "deformation")}
     kind, matrix, tiling = spec["kind"], spec["matrix"], spec["tiling"]
     stress_component = spec.get("stress_component", "12")
-    if kind not in {"none", "energy", "shear", "matrix", "disk", "stress"} or matrix not in MATRICES:
+    vtu_field = spec.get("vtu_field")
+    if kind not in COLOURED_FIELDS | {"none", "disk"} or matrix not in MATRICES:
         raise ValueError("Unknown animation type or matrix.")
+    if kind == "vtu":
+        if (not isinstance(vtu_field, (list, tuple)) or len(vtu_field) != 3 or
+                vtu_field[0] not in ("cell", "point") or not isinstance(vtu_field[1], str) or not vtu_field[1] or
+                (vtu_field[2] is not None and (type(vtu_field[2]) is not int or vtu_field[2] < 0))):
+            raise ExpectedError("Choose a field from the saved VTU fields.")
     if stress_component not in STRESS_COMPONENTS:
         raise ValueError("Choose a Cauchy stress component: xx, xy or yy.")
-    coloured_mesh = kind in {"energy", "shear", "matrix", "stress"}
+    coloured_mesh = kind in COLOURED_FIELDS
     with_nodes = kind != "disk" and spec.get("show_nodes", False)
     with_edges = kind != "disk" and spec.get("show_mesh_lines", False)
     dislocations = kind != "disk" and spec.get("dislocations", False)
@@ -527,7 +623,9 @@ def render(folder, output, spec, frames=None):
         raise ValueError("Choose the native mesh or Delaunay dislocation detector.")
     if dislocations and defect_method == "delaunay" and config["reconnectionMethod"] != "none":
         raise ExpectedError("Choose the native mesh detector for a run with reconnection.")
-    triangular = lattice == "triangular" or lattice == "auto" and config["energyFunction"] == "contiTriangular"
+    triangular = lattice == "triangular" or (
+        lattice == "auto" and config["energyFunction"] in TRIANGULAR_REFERENCE_POTENTIALS
+    )
     defect_lattice = (np.array([[1, .5], [0, np.sqrt(3) / 2]]) if triangular else np.eye(2)) if dislocations else None
     node_colours = spec.get("node_colours", NODE_COLOURS)
     if (cmap not in HEATMAPS or dpi not in VIDEO_DPI or not 4 <= title_size <= 16
@@ -551,11 +649,8 @@ def render(folder, output, spec, frames=None):
     counts = Counter(schedule)
     if preview:
         counts = {preview_frame_index(schedule, spec.get("preview_frame", "first")): 1}
-    limit = spec.get("limit")
+    limits = colour_limit_options(spec)
     range_from_last_frame = spec.get("range_from_last_frame", True)
-    lower_limit = spec.get("energy_min", 0.) if kind == "energy" else None
-    if limit is not None and (not np.isfinite(limit) or kind != "energy" and limit <= 0):
-        raise ValueError("The colour limit must be finite, and positive for a signed field.")
     opacity = spec.get("opacity", 100) / 100
     opacity_curve = spec.get("opacity_curve") if kind == "energy" else None
     if not 0 <= opacity <= 1:
@@ -566,8 +661,7 @@ def render(folder, output, spec, frames=None):
     bounds = np.array([corners.min(axis=0), corners.max(axis=0)]) if tiled else np.array([[np.inf] * 2, [-np.inf] * 2])
     minimum, maximum = np.inf, -np.inf
     csv_bounds, csv_maximum, scans = display_limit_sources(
-        folder, scheduled, kind=kind, tiled=tiled, limit=limit, lower_limit=lower_limit,
-        range_from_last_frame=range_from_last_frame)
+        folder, scheduled, tiled=tiled, range_from_last_frame=range_from_last_frame, **limits)
     if csv_bounds is not None:
         bounds = csv_bounds
     if csv_maximum is not None:
@@ -575,44 +669,40 @@ def render(folder, output, spec, frames=None):
     scan_bounds, scan_min, scan_max, scan_signed = scans
     scan_frames = list(display_scan_frames(scheduled, scans, range_from_last_frame=range_from_last_frame))
     if scan_frames:
-        signed_field = {"matrix": f"{matrix} matrix components", "shear": "integer shear",
-                        "stress": f"Cauchy stress σ{STRESS_COMPONENTS[stress_component]}"}
+        field = {"energy": "element energy", "matrix": f"{matrix} matrix components", "shear": "integer shear",
+                 "stress": f"Cauchy stress σ{STRESS_COMPONENTS[stress_component]}"}.get(kind)
+        if kind == "vtu":
+            field = vtu_field[1]
         quantities = [label for needed, label in (
-            (scan_bounds, "mesh bounds"), (scan_min, "minimum element energy"),
-            (scan_max, "maximum element energy"),
-            (scan_signed, f"maximum absolute {signed_field.get(kind, '')}"),
+            (scan_bounds, "mesh bounds"), (scan_min, f"minimum {field}"),
+            (scan_max, f"maximum {field}"), (scan_signed, f"maximum absolute {field}"),
         ) if needed]
         print(f"Scanning {len(scan_frames)} mesh states for fixed display limits ({', '.join(quantities)}).",
               file=sys.stderr, flush=True)
         for frame, scan_colours in scan_frames:
             _, _, polygons, values = read_frame(folder, frame, kind if scan_colours else "none", matrix, config,
-                                                stress_component=stress_component)
+                                                stress_component=stress_component, vtu_field=vtu_field)
             if scan_bounds:
                 bounds[0] = np.minimum(bounds[0], polygons.min(axis=(0, 1)))
                 bounds[1] = np.maximum(bounds[1], polygons.max(axis=(0, 1)))
             if scan_colours and (scan_min or scan_signed):
-                minimum = min(minimum, values.min())
+                minimum = min(minimum, float(values.min()))
             if scan_colours and (scan_max or scan_signed):
-                maximum = max(maximum, values.max())
-    if kind != "disk" and show_border:
+                maximum = max(maximum, float(values.max()))
+    if kind != "disk" and show_border and not tiled:
         bounds += np.array([[-.02], [.02]]) * (bounds[1] - bounds[0])
 
-    energy_range = energy_limits(minimum, maximum, lower_limit, limit) if kind == "energy" else None
-    magnitude = None
-    if coloured_mesh and kind != "energy":
-        magnitude = limit or max(abs(minimum), abs(maximum)) or 1.
-        if kind == "shear":
-            magnitude = math.ceil(magnitude)
-    if energy_range is not None:
-        scanned = [value if override is None else None
-                   for value, override in zip(energy_range, (lower_limit, limit), strict=True)]
-    else:
-        scanned = [None, magnitude if scan_signed else None]
-    if any(value is not None for value in scanned):
-        print(COLOUR_LIMITS_PROGRESS + json.dumps(scanned), file=sys.stderr, flush=True)
+    colour_range = animation_colour_range(minimum, maximum, **limits) if coloured_mesh else None
+    energy_range = colour_range if kind == "energy" else None
+    if colour_range is not None:
+        lower, upper = colour_range
+        scanned = [lower if not limits["symmetric"] and limits["lower_limit"] is None else None,
+                   upper if limits["limit"] is None else None]
+        if any(value is not None for value in scanned):
+            print(COLOUR_LIMITS_PROGRESS + json.dumps(scanned), file=sys.stderr, flush=True)
     settings = dict(folder=folder, config=config, kind=kind, matrix=matrix, cell=cell, bounds=bounds,
                     tiled=tiled, coloured_mesh=coloured_mesh, with_nodes=with_nodes, with_edges=with_edges,
-                    node_scale=node_scale, node_colours=node_colours, cmap=cmap, magnitude=magnitude,
+                    node_scale=node_scale, node_colours=node_colours, cmap=cmap, colour_range=colour_range,
                     dpi=dpi, show_legend=show_legend, legend_scale=legend_scale,
                     colourbar_position="right" if colourbar_position == "auto" else colourbar_position,
                     colourbar_length=colourbar_size / 100,
@@ -622,8 +712,8 @@ def render(folder, output, spec, frames=None):
                     bond_tolerance=spec.get("dislocation_bond_tolerance", DEFAULT_BOND_TOLERANCE),
                     dislocation_scale=.5 * dislocation_scale,
                     dislocation_width=1.25 * 1.3 * dislocation_thickness,
-                    energy_range=energy_range, opacity=opacity, opacity_curve=opacity_curve,
-                    stress_component=stress_component)
+                    opacity=opacity, opacity_curve=opacity_curve,
+                    stress_component=stress_component, vtu_field=vtu_field)
     if workers is not None:
         workers = min(workers, len(counts), os.cpu_count() or 1)
     jobs = ((index, frames[index]) for index in counts)

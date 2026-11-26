@@ -13,12 +13,66 @@ import numpy as np
 from MTS_Plotting.dislocations import circuit_charges, delaunay_dislocations, dislocation_candidates, dislocation_segments
 from MTS_Plotting.mesh_geometry import periodic_basis, reduce_basis, visible_periodic_images
 from MTS_Plotting.mesh_movie import (
-    COLOUR_LIMITS_PROGRESS, display_limit_sources, frame_schedule, node_classes, opacity_values, render,
+    COLOUR_LIMITS_PROGRESS, display_limit_sources, frame_schedule, node_classes, opacity_values, read_frame, render,
 )
 from MTS_Plotting.render_capacity import worker_count
 
 
 class MeshMovieTests(unittest.TestCase):
+    def test_reduced_lattice_angle_uses_lattice_metric_even_when_mesh_is_square(self):
+        import meshio
+        from MTS_Management.errors import ExpectedError
+
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            path = folder / "data" / "mesh.vtu"
+            path.parent.mkdir()
+            points = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.]])
+            mesh = meshio.Mesh(points, [("triangle", [[0, 1, 2], [1, 3, 2]])],
+                               cell_data={"G11": [np.ones(2)], "G12": [np.zeros(2)], "G22": [np.ones(2)]})
+            frame = {"name": path.name}
+            mesh.write(path)
+            with self.assertRaises(ExpectedError):
+                read_frame(folder, frame, "lattice_angle", "T", {})
+            mesh.cell_data.update({"C11": [np.ones(2)], "C12": [np.array([4., 2.5])],
+                                   "C22": [np.array([17., 7.])]})
+            mesh.write(path)
+            config = {"energyFunction": "conti2Phase"}
+            _, _, _, values = read_frame(folder, frame, "lattice_angle", "T", config)
+            np.testing.assert_allclose(values[:, 0], [90., 60.], atol=1e-12)
+
+            mesh.cell_data.update({"C12": [np.zeros(2)], "C22": [np.ones(2)]})
+            mesh.write(path)
+            _, _, _, values = read_frame(folder, frame, "lattice_angle", "T", {"energyFunction": "contiTriangular"})
+            np.testing.assert_allclose(values[:, 0], [60., 60.], atol=1e-12)
+
+            mesh.cell_data.update({"lattice_G11": [np.array([1., 4.])], "lattice_G12": [np.array([0., 2.])],
+                                   "lattice_G22": [np.array([1., 4.])]})
+            mesh.write(path)
+            _, _, _, values = read_frame(folder, frame, "lattice_angle", "T", config)
+            np.testing.assert_allclose(values[:, 0], [90., 60.], atol=1e-12)
+
+    def test_vtu_fields_keep_association_and_vector_component(self):
+        import meshio
+        from MTS_Management.data import vtu_fields
+
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            path = folder / "data" / "mesh.vtu"
+            path.parent.mkdir()
+            points = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.]])
+            cells = [("triangle", [[0, 1, 2], [1, 3, 2]])]
+            meshio.Mesh(
+                points, cells, point_data={"sample": np.array([[80, -7], [90, 1], [90, 3], [90, 8]])},
+                cell_data={"sample": [np.array([4., -6.])]},
+            ).write(path)
+            self.assertEqual(vtu_fields(path), {"cell": {"sample": 1}, "point": {"sample": 2}})
+            frame = {"name": path.name}
+            for field, expected in ((("cell", "sample", None), [[4.], [-6.]]),
+                                    (("point", "sample", 1), [[-1.], [4.]])):
+                _, _, _, values = read_frame(folder, frame, "vtu", "T", {}, vtu_field=field)
+                np.testing.assert_allclose(values, expected)
+
     def test_first_frame_preview_uses_last_vtu_limits_by_default(self):
         import meshio
         from MTS_Management.config import Config
@@ -56,6 +110,19 @@ class MeshMovieTests(unittest.TestCase):
             limits, = [json.loads(line.removeprefix(COLOUR_LIMITS_PROGRESS))
                        for line in progress.getvalue().splitlines() if line.startswith(COLOUR_LIMITS_PROGRESS)]
             self.assertEqual(limits, [None, .8])
+
+            for settings, expected in (
+                ({"kind": "vtu", "vtu_field": ["cell", "energy_field", None], "symmetric": False}, [2., 9.]),
+                ({"kind": "vtu", "vtu_field": ["cell", "energy_field", None], "symmetric": True}, [None, 9.]),
+                ({"kind": "stress", "symmetric": False, "limit": -.2}, [-.8, None]),
+            ):
+                with self.subTest(settings=settings):
+                    progress = StringIO()
+                    with patch("matplotlib.image.imsave"), redirect_stderr(progress):
+                        render(folder, folder / "preview.png", spec | {"range_from_last_frame": False} | settings)
+                    limits, = [json.loads(line.removeprefix(COLOUR_LIMITS_PROGRESS))
+                               for line in progress.getvalue().splitlines() if line.startswith(COLOUR_LIMITS_PROGRESS)]
+                    self.assertEqual(limits, expected)
 
     def test_display_limits_follow_selected_saved_frames(self):
         frames = [{"step": 2, "load": .001}, {"step": 4, "load": .003}]

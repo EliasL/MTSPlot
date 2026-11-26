@@ -1,12 +1,17 @@
 """Periodic images and deformation coordinates for native MTS2D meshes."""
 
 import numpy as np
+from MTS_Management.config import TRIANGULAR_REFERENCE_POTENTIALS
+from MTM_Math.reduction import lagrange_reduction_components
+
+
+TRIANGULAR_BASIS = np.array([[1., .5], [0., np.sqrt(3) / 2]])
 
 
 def reference_cell(config):
     width, height = config["cols"], config["rows"]
-    if config["energyFunction"] == "contiTriangular":
-        return np.array([[width, height / 2], [0, np.sqrt(3) * height / 2]])
+    if config["energyFunction"] in TRIANGULAR_REFERENCE_POTENTIALS:
+        return TRIANGULAR_BASIS * [width, height]
     return np.diag([float(width), float(height)])
 
 
@@ -108,3 +113,32 @@ def poincare_coordinates(matrix):
         raise ValueError("The Poincaré disk requires orientation-preserving deformation.")
     a, b, c = metric[:, 0, 0], metric[:, 0, 1], metric[:, 1, 1]
     return np.column_stack((a - c, 2 * b)) / (a + c + 2 * determinant)[:, None]
+
+
+def reduced_lattice_metric_from_strain(c11, c12, c22, *, energy_function, reduction=None):
+    """Recover the constitutive lattice metric from the sample-relative strain."""
+    basis = reduction
+    if energy_function in TRIANGULAR_REFERENCE_POTENTIALS:
+        # The unit-area material reference map in Lundheim, Appendix B.3.
+        reference = TRIANGULAR_BASIS / np.sqrt(np.linalg.det(TRIANGULAR_BASIS))
+        basis = reference if reduction is None else reference @ reduction
+    if basis is not None:
+        strain = np.stack((c11, c12, c12, c22), axis=-1).reshape(-1, 2, 2)
+        metric = basis.swapaxes(-1, -2) @ strain @ basis
+        c11, c12, c22 = metric[:, 0, 0], metric[:, 0, 1], metric[:, 1, 1]
+    if reduction is not None:
+        return c11, c12, c22
+    g11, g22, g12, _ = lagrange_reduction_components(c11, c22, c12)
+    return g11, g12, g22
+
+
+def reduced_lattice_angles(g11, g12, g22):
+    """Return the acute basis angle in degrees from the reduced lattice Gram matrix."""
+    if not (g11.shape == g12.shape == g22.shape):
+        raise ValueError("Reduced lattice metric components have different sizes.")
+    if not np.all(np.isfinite([g11, g12, g22])) or np.any((g11 <= 0) | (g22 <= 0)):
+        raise ValueError("Expected a finite, positive-definite reduced lattice metric.")
+    cosine = np.abs(g12) / (np.sqrt(g11) * np.sqrt(g22))
+    if np.any(~np.isfinite(cosine) | (cosine >= 1)):
+        raise ValueError("Expected a finite, positive-definite reduced lattice metric.")
+    return np.degrees(np.arccos(cosine))
