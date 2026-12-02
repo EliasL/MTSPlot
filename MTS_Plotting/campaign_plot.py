@@ -1,5 +1,6 @@
 """Campaign-selected response curves and scalar comparisons from local runs."""
 
+import csv
 import json
 from collections import defaultdict
 from functools import lru_cache
@@ -12,7 +13,8 @@ from MTS_Management.config import DEFAULTS
 from MTS_Management.data import macro_reader, seed_group_fields
 from MTS_Management.files import file_digest
 
-from .runs import Run
+from .fits import fit_series
+from .runs import Run, accepted_macro_rows
 
 LABELS = {
     "size": "System size L", "nrThreads": "Threads", "preconditioner": "Preconditioner",
@@ -31,7 +33,9 @@ ABBREVIATIONS = {"size": "L", "nrThreads": "t", "reconnectionMethod": "R", "prec
 COMMON_Y = ["avg_sigma12", "indentation_force", "avg_energy", "total_energy", "avg_sigma11", "avg_sigma22",
             "elastic_minimization_s", "plastic_minimization_s", "first_minimization_s",
             "tangent_preparation_s", "total_runtime_s"]
-APPEARANCE = {"ncols", "legend_loc", "legend_style", "legend_aliases", "xlim", "ylim", "xscale", "yscale", "show_all", "xlabel", "ylabel"}
+APPEARANCE = {"ncols", "legend_loc", "legend_style", "legend_aliases", "xlim", "ylim", "xscale", "yscale",
+              "show_all", "xlabel", "ylabel", "x_plain_ticks", "y_plain_ticks", "x_data_ticks", "y_data_ticks",
+              "legend_split", "fit_model", "fit_group", "fit_range"}
 
 
 def plot_definition(path, run_manifests=None, *, root=None):
@@ -161,21 +165,25 @@ def describe(campaign, sources, root=None, *, run_manifests=None):
         path = folder / "macroData.csv"
         if not path.exists():
             continue
-        with path.open(newline="") as stream:
-            reader = macro_reader(stream, allow_incomplete_tail=monitor and not (folder / "termination.json").exists())
-            if not reader.fieldnames or "load" not in reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
-                raise ValueError(f"Invalid macro CSV header: {path}")
-            headers.update(reader.fieldnames or [])
-            first = next(reader, {})
-            if None in first or any(v is None for v in first.values()):
-                raise ValueError(f"Malformed macro CSV: {path}")
-            populated += bool(first)
-            for key, value in first.items():
-                try:
-                    if np.isfinite(number(value, key)):
-                        available.add(key)
-                except ValueError:
-                    pass  # Text columns are not quantitative axes.
+        try:
+            with path.open(newline="") as stream:
+                reader = macro_reader(stream, allow_incomplete_tail=partial_macro_csv(path))
+                fields = reader.fieldnames
+                first = next(reader, {})
+        except (ValueError, OSError, csv.Error):
+            continue  # Report unusable data for selected runs during preparation.
+        if not fields or "load" not in fields or len(set(fields)) != len(fields):
+            continue
+        if None in first or any(v is None for v in first.values()):
+            continue
+        headers.update(fields)
+        populated += bool(first)
+        for key, value in first.items():
+            try:
+                if np.isfinite(number(value, key)):
+                    available.add(key)
+            except ValueError:
+                pass  # Text columns are not quantitative axes.
     quantities = {k: {"label": LABELS.get(k, k), "kind": "macro", "available": k in available}
                   for k in available | {"load", "total_energy", "avg_energy", "avg_sigma12", "avg_sigma11", "avg_sigma22"}}
     for key, label in METRICS.items():
@@ -254,13 +262,18 @@ def prepare(campaign, root, spec, schema=None):
         if spec.get("normalization", "none") != "none":
             raise ValueError("System-size normalization requires a simulation selection.")
         path = Path(campaign)
+        partial = partial_macro_csv(path)
         with path.open(encoding="utf-8-sig", newline="") as stream:
-            values = [(number(row[spec["x"]], spec["x"]), number(row[spec["y"]], spec["y"]))
-                      for row in csv_rows(stream, path)]
+            rows = list(csv_rows(stream, path))
+        accepted = accepted_macro_rows(rows, path, partial=partial) if partial else rows
+        values = [(number(row[spec["x"]], spec["x"]), number(row[spec["y"]], spec["y"]))
+                  for row in accepted]
         if not values or not np.all(np.isfinite(values)):
             raise ValueError("The selected CSV columns must contain finite numeric values.")
         x, y = map(list, zip(*values))
-        warnings = ["The simulation has no termination record. The CSV contains partial data."] if partial_macro_csv(path) else []
+        warnings = ["The simulation has no termination record. The CSV contains partial data."] if partial else []
+        if len(accepted) < len(rows):
+            warnings.append(f"Omitted {len(rows) - len(accepted)} failed-step diagnostic rows.")
         return {"mode": "curve", "series": [dict(color=None, gradient=None, x=x, mean=y, sd=None)],
                 "warnings": warnings, "runs": 1, "expected": 1}
     _, expected, varied, selected_runs = plot_definition(campaign, run_manifests, root=root)
@@ -286,7 +299,12 @@ def prepare(campaign, root, spec, schema=None):
     if len({r.manifest["executable_sha256"] for r in runs}) > 1:
         raise ValueError("Selected runs use different executables; choose a consistent data collection.")
     curve = spec["x"] not in varied
-    groups, warnings, excluded, partial = defaultdict(list), [], 0, 0
+    timing = spec["y"] in METRICS
+    reduction = spec.get("reduction", "last")
+    if not curve and not timing and reduction not in REDUCTIONS:
+        raise ValueError("Unknown scalar reduction.")
+    groups, warnings, invalid = defaultdict(list), [], []
+    excluded = partial = discarded = 0
     for run in runs:
         values = selected[run.config.config_hash]
         divisor = {"none": 1, "L": run.config["rows"], "N": run.config["rows"] * run.config["cols"]}[spec.get("normalization", "none")]
@@ -294,37 +312,49 @@ def prepare(campaign, root, spec, schema=None):
         if not (run.folder / "macroData.csv").exists():
             excluded += 1
             continue
-        if spec["y"] in METRICS:
-            summary = timing_summary(run)
-            value = summary[spec["y"]]
-            if not summary["eligible"] or value is None:
-                excluded += 1
-                continue
-            y = np.array([value / divisor])
-        else:
-            rows = run.macros(allow_incomplete_tail=monitor and run.termination is None)
-            if not rows:
-                excluded += 1
-                continue
-            def column(key):
-                if key not in rows[0]:
-                    raise ValueError(f"Column {key} is unavailable: {run.folder}")
-                result = np.array([number(row[key], key) for row in rows])
-                if not np.all(np.isfinite(result)):
-                    raise ValueError(f"Non-finite {key}: {run.folder}")
-                return result
-            y = column(spec["y"]) / divisor
+        omitted = 0
+        try:
+            if timing:
+                if (not run.termination or not run.termination["targetsMet"]
+                        or run.config["logDuringMinimization"] or run.config["fullMinimizationLogging"]):
+                    excluded += 1
+                    continue
+                summary = timing_summary(run)
+                value = summary[spec["y"]]
+                if not summary["eligible"] or value is None:
+                    excluded += 1
+                    continue
+                sample = value / divisor
+            else:
+                raw = run.macros(allow_incomplete_tail=run.termination is None)
+                rows = accepted_macro_rows(raw, run.folder, partial=run.termination is None)
+                if not rows:
+                    excluded += 1
+                    continue
+                omitted = len(raw) - len(rows)
+
+                def column(key):
+                    if key not in rows[0]:
+                        raise ValueError(f"Column {key} is unavailable.")
+                    result = np.array([number(row[key], key) for row in rows])
+                    if not np.all(np.isfinite(result)):
+                        raise ValueError(f"Non-finite values in {key}.")
+                    return result
+
+                y = column(spec["y"]) / divisor
+                if curve:
+                    sample = (column("load"), column(spec["x"]), y)
+                else:
+                    value = {"last": lambda: y[-1], "first": lambda: y[0], "mean": y.mean,
+                             "min": y.min, "max": y.max}[reduction]()
+                    sample = float(value)
+        except (ValueError, KeyError, OSError, csv.Error) as error:
+            invalid.append(f"{run.folder.name}: {error}")
+            continue
+        discarded += omitted
         partial += run.termination is None
-        if curve:
-            sample = (column("load"), column(spec["x"]), y)
-        else:
-            reduction = spec.get("reduction", "last")
-            if reduction not in REDUCTIONS:
-                raise ValueError("Unknown scalar reduction.")
-            value = {"last": lambda: y[-1], "first": lambda: y[0], "mean": y.mean,
-                     "min": y.min, "max": y.max}[reduction]()
+        if not curve:
             key += (values[spec["x"]],)
-            sample = float(value)
         groups[key].append((values["seed"], sample))
     series = []
     for key, samples in sorted(groups.items(), key=lambda item: json.dumps(item[0])):
@@ -338,8 +368,6 @@ def prepare(campaign, root, spec, schema=None):
             values = [s[1] for s in samples]
             item.update(x=key[2], mean=float(np.mean(values)), sd=float(np.std(values, ddof=1)) if len(values) > 1 else None)
         series.append(item)
-    if not series:
-        raise ValueError("No usable data matches this selection. Timing summaries require completed sample targets without diagnostic logging.")
     if any(s.get("interpolated") for s in series):
         warnings.append("Seeds have mismatched load points. The mean and sample standard deviation use interpolation within their common load range; no extrapolation is used.")
     if seed == "all" and any(s["seeds"] == 1 for s in series):
@@ -348,8 +376,19 @@ def prepare(campaign, root, spec, schema=None):
         warnings.append(f"{len(selected) - len(runs)} of {len(selected)} selected campaign runs are absent from this local collection; available seeds may be incomplete.")
     if excluded:
         warnings.append(f"{excluded} local runs were excluded because the required data or eligible timing samples were unavailable.")
+    if invalid:
+        examples = " ".join(invalid[:3])
+        more = f" ({len(invalid) - 3} more.)" if len(invalid) > 3 else ""
+        warnings.append(f"Excluded {len(invalid)} runs with invalid data. {examples}{more}")
     if partial:
         warnings.append(f"{partial} included runs have no termination record; the plotted data is partial.")
+    if discarded:
+        warnings.append(f"Omitted {discarded} failed-step diagnostic rows.")
+    if not series:
+        message = "No usable data matches this selection."
+        if timing:
+            message += " Timing summaries require completed sample targets without diagnostic logging."
+        raise ValueError(" ".join([message, *warnings]))
     return {"mode": "curve" if curve else "scalar", "series": series, "warnings": warnings,
             "runs": sum(s["seeds"] for s in series), "expected": len(selected)}
 
@@ -380,8 +419,14 @@ def prepared_plot(campaign, root, spec):
 @lru_cache(maxsize=4)
 def _prepared(campaign, root, selection, stamps):
     spec = json.loads(selection)
-    schema = describe(campaign, [root], root, run_manifests=spec.get("run_manifests"))
+    schema = describe(campaign, [], root, run_manifests=spec.get("run_manifests"))
     return schema, prepare(campaign, root, spec, schema)
+
+
+def axis_values(result, field):
+    for series in result["series"]:
+        values = series[field]
+        yield from values if isinstance(values, list) else (values,)
 
 
 def validate_axes(result, spec):
@@ -390,8 +435,7 @@ def validate_axes(result, spec):
         scale = spec.get(axis + "scale", "linear")
         if scale not in {"linear", "log"}:
             raise ValueError(f"Unknown {axis.upper()} axis scale.")
-        values = [v for s in result["series"] for v in (s[field] if isinstance(s[field], list) else [s[field]])]
-        if scale == "log" and any(type(v) not in (int, float) or v <= 0 for v in values):
+        if scale == "log" and any(type(v) not in (int, float) or v <= 0 for v in axis_values(result, field)):
             raise ValueError(f"Logarithmic {axis.upper()} requires strictly positive numeric values.")
         limits = spec.get(axis + "lim")
         if limits is not None and (len(limits) != 2 or not np.all(np.isfinite(limits)) or limits[0] >= limits[1]
@@ -400,6 +444,35 @@ def validate_axes(result, spec):
     if spec.get("yscale") == "log" and any(s["sd"] is not None and np.any(np.array(s["mean"]) - s["sd"] <= 0) for s in result["series"]):
         warnings.append("Nonpositive uncertainty bounds are not visible on logarithmic Y.")
     return warnings
+
+
+def configure_ticks(axis, result, spec, name, field):
+    from matplotlib.ticker import FixedLocator, FuncFormatter, LogFormatterSciNotation, NullFormatter, ScalarFormatter
+
+    def plain_number(value):
+        return np.format_float_positional(value, precision=12, unique=False, fractional=False, trim="-")
+
+    if spec.get(name + "_data_ticks"):
+        limits = spec.get(name + "lim")
+        values = axis_values(result, field)
+        if limits is not None:
+            values = (value for value in values if limits[0] <= value <= limits[1])
+        axis.set_major_locator(FixedLocator(sorted(set(values))))
+        axis.set_major_formatter(FuncFormatter(lambda value, _: plain_number(value)))
+        axis.set_minor_formatter(NullFormatter())
+    elif spec.get(name + "_plain_ticks"):
+        if axis.get_scale() == "log":
+            class PlainLogFormatter(LogFormatterSciNotation):
+                def __call__(self, value, pos=None):
+                    return plain_number(value) if super().__call__(value, pos) else ""
+
+            axis.set_major_formatter(PlainLogFormatter(labelOnlyBase=True))
+            # Preserve Matplotlib's adaptive minor label selection on narrow ranges.
+            axis.set_minor_formatter(PlainLogFormatter())
+        else:
+            formatter = ScalarFormatter(useOffset=False)
+            formatter.set_scientific(False)
+            axis.set_major_formatter(formatter)
 
 
 def legend_label(schema, spec, category, shade):
@@ -411,20 +484,25 @@ def legend_label(schema, spec, category, shade):
                      for k, v in (("color", category), ("gradient", shade)) if spec.get(k)) or schema["quantities"][spec["y"]]["label"]
 
 
-def plot(campaign, root, path, spec):
+def draw(schema, result, spec):
+    """Draw prepared campaign data and return an editable Matplotlib figure and axes."""
     import matplotlib as mpl
     from matplotlib import pyplot as plt
+    from matplotlib.lines import Line2D
     from .style import STYLE, figure
-    schema, cached = prepared_plot(campaign, root, spec)
-    result = cached | {"warnings": cached["warnings"] + validate_axes(cached, spec)}
-    path = Path(path)
-    if path.suffix not in {".pdf", ".png"}:
-        raise ValueError("Figures require PDF or PNG output.")
+
+    validate_axes(result, spec)
+    fits = fit_series(result, spec)
     categories = sorted({s["color"] for s in result["series"]})
     shades = sorted({s["gradient"] for s in result["series"]})
     positions = sorted({s["x"] for s in result["series"]}) if result["mode"] == "scalar" else []
     categorical = any(type(x) not in (int, float) for x in positions)
     coordinates = {x: i if categorical else x for i, x in enumerate(positions)}
+    split = spec.get("legend_split") and spec.get("color") and spec.get("gradient")
+    colors = [np.array((mpl.colormaps["tab10"](i) if len(categories) <= 10 else
+                        mpl.colormaps["turbo"](i / (len(categories) - 1)))[:3])
+              for i in range(len(categories))]
+    tints = [.9] if len(shades) == 1 else np.linspace(.4, 1, len(shades))
     with mpl.rc_context(STYLE):
         fig, ax = figure(width=4.8, height=3.1)
         try:
@@ -433,11 +511,8 @@ def plot(campaign, root, path, spec):
                     members = [s for s in result["series"] if s["color"] == category and s["gradient"] == shade]
                     if not members:
                         continue
-                    ink = np.array((mpl.colormaps["tab10"](i) if len(categories) <= 10 else
-                                    mpl.colormaps["turbo"](i / (len(categories) - 1)))[:3])
-                    tint = .9 if len(shades) == 1 else .4 + .6 * j / (len(shades) - 1)
-                    ink = 1 - tint * (1 - ink)
-                    label = legend_label(schema, spec, category, shade)
+                    ink = 1 - tints[j] * (1 - colors[i])
+                    label = "_nolegend_" if split else legend_label(schema, spec, category, shade)
                     if result["mode"] == "curve":
                         item = members[0]
                         ax.plot(item["x"], item["mean"], color=ink, label=label)
@@ -469,12 +544,58 @@ def plot(campaign, root, path, spec):
             for key in ("xlim", "ylim"):
                 if spec.get(key) is not None:
                     getattr(ax, "set_" + key)(spec[key])
-            ax.legend(loc=spec.get("legend_loc", "best"), ncols=spec.get("ncols", 1), frameon=True)
+            if not categorical:
+                configure_ticks(ax.xaxis, result, spec, "x", "x")
+            configure_ticks(ax.yaxis, result, spec, "y", "mean")
+            fit_lines = []
+            group_by = spec.get("fit_group", "none")
+            for fit in fits:
+                group = fit["group"]
+                color, name = "black", ""
+                if group_by == "color":
+                    color = colors[categories.index(group)]
+                    name = legend_label(schema, spec | {"gradient": None}, group, None)
+                elif group_by == "gradient":
+                    color = str(float(1 - tints[shades.index(group)]))
+                    name = legend_label(schema, spec | {"color": None}, None, group)
+                metric = "p" if spec["fit_model"] == "power" else "slope"
+                label = f"{name}, {metric}={fit['slope']:.3g}" if name else f"Fit {metric}={fit['slope']:.3g}"
+                line, = ax.plot(fit["x"], fit["y"], color=color, linestyle="--", linewidth=1.5,
+                                zorder=4, label=label)
+                fit_lines.append(line)
+            legend = {}
+            if split:
+                keys = [Line2D([], [], color=ink, label=legend_label(schema, spec | {"gradient": None}, category, None))
+                        for category, ink in zip(categories, colors)]
+                keys += [Line2D([], [], color=str(float(1 - tint)),
+                               label=legend_label(schema, spec | {"color": None}, None, shade))
+                         for shade, tint in zip(shades, tints)]
+                legend["handles"] = keys + fit_lines
+            ax.legend(loc=spec.get("legend_loc", "best"), ncols=spec.get("ncols", 1), frameon=True, **legend)
+        except BaseException:
+            plt.close(fig)
+            raise
+    return fig, ax
+
+
+def plot(campaign, root, path, spec):
+    import matplotlib as mpl
+    from matplotlib import pyplot as plt
+    from .style import STYLE
+
+    path = Path(path)
+    if path.suffix not in {".pdf", ".png"}:
+        raise ValueError("Figures require PDF or PNG output.")
+    schema, prepared = prepared_plot(campaign, root, spec)
+    warnings = validate_axes(prepared, spec)
+    with mpl.rc_context(STYLE):
+        fig, _ = draw(schema, prepared, spec)
+        try:
             path.parent.mkdir(parents=True, exist_ok=True)
             fig.savefig(path, bbox_inches="tight", dpi=120)
         finally:
             plt.close(fig)
-    return result
+    return prepared | {"warnings": prepared["warnings"] + warnings}
 
 
 def preview(campaign, root, path, spec):

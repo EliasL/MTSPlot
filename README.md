@@ -67,8 +67,20 @@ range when grids differ, with a warning. Uncertainty is sample standard
 deviation across seeds. No extrapolation or missing-seed imputation is applied.
 For parametric response plots, X is the seed mean and uncertainty is shown on Y.
 Independent `xscale` and `yscale` selections accept `"linear"` or `"log"`;
-logarithmic axes reject nonpositive data. `legend_style` accepts `"compact"`,
+logarithmic axes reject nonpositive data. Set `x_plain_ticks` or `y_plain_ticks`
+to display automatic tick labels without scientific notation. Set `x_data_ticks`
+or `y_data_ticks` to place ticks at distinct plotted values with plain labels.
+Y ticks use the plotted values at the centers of uncertainty intervals.
+`legend_style` accepts `"compact"`,
 `"full"` or `"custom"`, with custom parameter labels in `legend_aliases`.
+Set `legend_split=True` to show separate color and grayscale keys when both
+color and gradient are assigned.
+`fit_model` accepts `"none"`, `"linear"` or `"power"`. A linear fit uses the
+plotted values and a power-law fit uses their logarithms on log–log axes.
+`fit_group` selects one slope overall (`"none"`), per color or per gradient.
+Each plotted series has its own intercept. Fits use X values shared by every
+series, optionally restricted to the inclusive `fit_range`. Fit lines span
+the included observations and use the mean intercept in the fitted coordinates.
 Compact defaults include L for size, t for threads, R for reconnection and C for
 preconditioner. Direct PNG previews use the same drawing function as PDF export.
 Reduced numerical data is cached separately from appearance settings and

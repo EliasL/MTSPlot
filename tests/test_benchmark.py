@@ -65,23 +65,34 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cumulative"):
             timing_summary(run)
 
-    def test_failed_step_diagnostic_rows_do_not_interrupt_campaign_timings(self):
+    def test_campaign_recovers_failed_step_suffix_and_skips_unusable_runs(self):
         finished = self.run_fixture(nrThreads=1)
         partial = self.run_fixture(finished=False, nrThreads=2)
+        invalid = self.run_fixture(nrThreads=3)
         path = partial.folder / "macroData.csv"
         with path.open("a") as stream:
             stream.write(".15003,4,2,1,1,plastic,17s,2,21s\n"
                          ".15003,4,2,1,1,plastic,23s,3,27s\n")
+        broken = invalid.folder / "macroData.csv"
+        broken.write_text(broken.read_text().replace(",plastic,12s,1,", ",plastic,12s,nan,"))
+        campaign = self.root / "simulations.json"
+        campaign.write_text(json.dumps({"name": "Test", "runs": [
+            {"label": "Run", "settings": run.config.as_dict()} for run in (finished, partial, invalid)]}))
+
+        timings = prepare(campaign, self.root, {"x": "nrThreads", "y": "elastic_minimization_s"})
+        self.assertEqual([(point["x"], point["mean"]) for point in timings["series"]], [(1, 3.0)])
+        self.assertTrue(any(invalid.folder.name in warning for warning in timings["warnings"]))
+        self.assertTrue(any("eligible timing samples" in warning for warning in timings["warnings"]))
+
+        response = prepare(campaign, self.root, {"x": "load", "y": "tangent_preparation_time_s",
+                                                "fixed": {"nrThreads": 2}})
+        series, = response["series"]
+        self.assertEqual((series["x"][-1], series["mean"][-1]), (.15002, 1))
+        self.assertIn("Omitted 2 failed-step diagnostic rows.", response["warnings"])
+
         summary = timing_summary(partial)
         self.assertEqual((summary["completed_steps"], summary["total_runtime_s"]), (2, 14))
         self.assertFalse(summary["eligible"])
-        campaign = self.root / "simulations.json"
-        campaign.write_text(json.dumps({"name": "Test", "runs": [
-            {"label": "Run", "settings": run.config.as_dict()} for run in (finished, partial)]}))
-        result = prepare(campaign, self.root, {"x": "nrThreads", "y": "elastic_minimization_s"})
-        self.assertEqual([(item["x"], item["mean"]) for item in result["series"]], [(1, 3)])
-        self.assertTrue(any("1 local runs were excluded" in warning for warning in result["warnings"]))
-
         path.write_text(path.read_text().replace(".15003,4,2", ".15003,5,2"))
         with self.assertRaisesRegex(ValueError, "contiguous steps"):
             timing_summary(partial)
