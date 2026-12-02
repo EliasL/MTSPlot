@@ -6,6 +6,7 @@ import unittest
 
 from MTS_Management.config import Config
 from MTS_Plotting.benchmark import plot_benchmark, summarize, timing_summary
+from MTS_Plotting.campaign_plot import prepare
 from MTS_Plotting.runs import Run
 
 
@@ -23,13 +24,13 @@ class BenchmarkTests(unittest.TestCase):
         (folder / "manifest.json").write_text(json.dumps(dict(
             settings=config.as_dict(), config_hash=config.config_hash,
             executable_sha256="fixture", campaign="Test")))
-        rows = [dict(load=".15", completed_steps=0, plastic_steps=0, elastic_steps=0,
+        rows = [dict(load=".15", load_step=1, completed_steps=0, plastic_steps=0, elastic_steps=0,
                      step_class="initialization", minimization_time="2s",
                      tangent_preparation_time_s=0, run_time="3s"),
-                dict(load=".15001", completed_steps=1, plastic_steps=0, elastic_steps=1,
+                dict(load=".15001", load_step=2, completed_steps=1, plastic_steps=0, elastic_steps=1,
                      step_class="elastic", minimization_time="5s",
                      tangent_preparation_time_s=1, run_time="6s"),
-                dict(load=".15002", completed_steps=2, plastic_steps=1, elastic_steps=1,
+                dict(load=".15002", load_step=3, completed_steps=2, plastic_steps=1, elastic_steps=1,
                      step_class="plastic", minimization_time="12s",
                      tangent_preparation_time_s=1, run_time="14s")]
         with (folder / "macroData.csv").open("w", newline="") as stream:
@@ -63,6 +64,37 @@ class BenchmarkTests(unittest.TestCase):
         path.write_text(original.replace(",5s,", ",1s,"))
         with self.assertRaisesRegex(ValueError, "cumulative"):
             timing_summary(run)
+
+    def test_campaign_recovers_failed_step_suffix_and_skips_unusable_runs(self):
+        finished = self.run_fixture(nrThreads=1)
+        partial = self.run_fixture(finished=False, nrThreads=2)
+        invalid = self.run_fixture(nrThreads=3)
+        path = partial.folder / "macroData.csv"
+        with path.open("a") as stream:
+            stream.write(".15003,4,2,1,1,plastic,17s,2,21s\n"
+                         ".15003,4,2,1,1,plastic,23s,3,27s\n")
+        broken = invalid.folder / "macroData.csv"
+        broken.write_text(broken.read_text().replace(",plastic,12s,1,", ",plastic,12s,nan,"))
+        campaign = self.root / "simulations.json"
+        campaign.write_text(json.dumps({"name": "Test", "runs": [
+            {"label": "Run", "settings": run.config.as_dict()} for run in (finished, partial, invalid)]}))
+
+        timings = prepare(campaign, self.root, {"x": "nrThreads", "y": "elastic_minimization_s"})
+        self.assertEqual([(point["x"], point["mean"]) for point in timings["series"]], [(1, 3.0)])
+        self.assertTrue(any(invalid.folder.name in warning for warning in timings["warnings"]))
+        self.assertTrue(any("eligible timing samples" in warning for warning in timings["warnings"]))
+
+        response = prepare(campaign, self.root, {"x": "load", "y": "tangent_preparation_time_s",
+                                                "fixed": {"nrThreads": 2}})
+        series, = response["series"]
+        self.assertEqual((series["x"][-1], series["mean"][-1]), (.15002, 1))
+        self.assertIn("Omitted 2 failed-step diagnostic rows.", response["warnings"])
+
+        summary = timing_summary(partial)
+        self.assertEqual((summary["completed_steps"], summary["total_runtime_s"]), (2, 14))
+        path.write_text(path.read_text().replace(".15003,4,2", ".15003,5,2"))
+        with self.assertRaisesRegex(ValueError, "contiguous steps"):
+            timing_summary(partial)
 
     def test_campaign_missing_and_foreign_data(self):
         run = self.run_fixture()

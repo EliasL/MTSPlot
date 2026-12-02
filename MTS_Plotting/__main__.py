@@ -2,6 +2,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import sys
 
 from .benchmark import DIMENSIONS, METRICS, figure_name, plot_benchmark, summarize
 
@@ -24,6 +25,8 @@ def main():
     parser.add_argument("--save-summary", type=Path, help="Optionally save the printed JSON report outside figures")
     args = parser.parse_args()
     rows, audit = summarize(args.data, campaign=args.campaign)
+    for warning in audit["warnings"]:
+        print(f"Warning: {warning}", file=sys.stderr)
     args.output.mkdir(parents=True, exist_ok=True)
     files = []
     if not args.summary_only:

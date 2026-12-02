@@ -10,6 +10,7 @@ import numpy as np
 
 from MTS_Management.config import Config
 from MTS_Plotting.campaign_plot import prepare, plot, prepared_plot, validate_axes
+from MTS_Plotting.fits import fit_series
 
 
 class CampaignPlotTests(unittest.TestCase):
@@ -92,6 +93,32 @@ class CampaignPlotTests(unittest.TestCase):
         _, updated = prepared_plot(self.campaign, self.root, spec | {"legend_style": "full"})
         self.assertEqual(updated["series"][0]["mean"], [0, 1, 4])
         self.assertEqual(result["series"][0]["mean"], [0, 1, 2])
+
+    def test_grouped_power_fits_use_shared_sizes_and_allow_different_thread_intercepts(self):
+        points = [
+            dict(color=thread, gradient=method, x=x, mean=offset * x**exponent)
+            for method, exponent in (("edgeFlip", 4), ("none", 2))
+            for thread, offset in ((1, 4), (8, 1)) for x in (2, 4, 8)
+        ]
+        points.append(dict(color=8, gradient="edgeFlip", x=16, mean=1e12))
+        spec = dict(fit_model="power", fit_group="gradient", gradient="reconnectionMethod",
+                    xscale="log", yscale="log")
+        fits = fit_series({"series": points}, spec)
+        self.assertEqual([fit["group"] for fit in fits], ["edgeFlip", "none"])
+        np.testing.assert_allclose([fit["slope"] for fit in fits], [4, 2])
+        for fit, exponent in zip(fits, (4, 2)):
+            np.testing.assert_allclose(fit["x"][[0, -1]], [2, 8])
+            np.testing.assert_allclose(fit["y"], 2 * fit["x"]**exponent)
+
+    def test_linear_fit_range_operates_on_untransformed_points(self):
+        result = {"series": [dict(color=None, gradient=None, x=[1, 2, 4, 8], mean=[100, 7, 11, 19])]}
+        spec = dict(fit_model="linear", fit_range=(2, 8), xscale="log", yscale="log")
+        fit, = fit_series(result, spec)
+        self.assertAlmostEqual(fit["slope"], 2)
+        np.testing.assert_allclose(fit["x"][[0, -1]], [2, 8])
+        np.testing.assert_allclose(fit["y"], 3 + 2 * fit["x"])
+        with self.assertRaisesRegex(ValueError, "two distinct X values"):
+            fit_series(result, spec | {"fit_range": (2, 3)})
 
 
 if __name__ == "__main__":

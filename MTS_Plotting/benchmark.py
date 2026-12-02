@@ -1,6 +1,7 @@
 """Per-seed timings from cumulative counters, separated by step class."""
 
 from collections import defaultdict
+import csv
 import json
 import math
 from pathlib import Path
@@ -11,7 +12,7 @@ from datetime import datetime, timezone
 from matplotlib import pyplot as plt
 import matplotlib as mpl
 
-from .runs import discover
+from .runs import accepted_macro_rows, discover
 from .style import STYLE, figure
 
 METRICS = {
@@ -52,14 +53,12 @@ def timing_summary(run):
         if term is not None:
             raise ValueError(f"Terminated run has no macro table: {run.folder}")
         return result
-    rows = run.macros()
+    rows = accepted_macro_rows(run.macros(allow_incomplete_tail=term is None),
+                               run.folder, partial=term is None)
     if not rows:
         if term is not None:
             raise ValueError(f"Terminated run has an empty macro table: {run.folder}")
         return result
-    steps = [int(row["completed_steps"]) for row in rows]
-    if steps != list(range(len(rows))):
-        raise ValueError(f"Expected initialization followed by contiguous steps: {run.folder}")
     times = [seconds(row["minimization_time"]) for row in rows]
     tangent = [float(row["tangent_preparation_time_s"]) for row in rows]
     for values in (times, tangent):
@@ -76,10 +75,11 @@ def timing_summary(run):
     plastic = int(last["plastic_steps"])
     if plastic != len(by_class["plastic"]) or int(last["elastic_steps"]) != len(by_class["elastic"]):
         raise ValueError(f"Step counters disagree with classifications: {run.folder}")
-    if term is not None and (term["steps"] != steps[-1] or term["plasticSteps"] != plastic):
+    completed = int(last["completed_steps"])
+    if term is not None and (term["steps"] != completed or term["plasticSteps"] != plastic):
         raise ValueError(f"Termination and macro table disagree: {run.folder}")
     eligible = bool(term and term["targetsMet"] and not diagnostic)
-    result.update(eligible=eligible, plastic_steps=plastic, completed_steps=steps[-1],
+    result.update(eligible=eligible, plastic_steps=plastic, completed_steps=completed,
                   first_minimization_s=times[0], tangent_preparation_s=tangent[-1],
                   total_runtime_s=seconds(last["run_time"]))
     for kind in ("elastic", "plastic"):
@@ -93,15 +93,22 @@ def summarize(root, *, campaign=None):
     runs = discover(root)
     expected = None
     if campaign:
-        # Share campaign parsing too; it validates complete settings and duplicates.
-        from MTS_Management.campaign import campaign_entries
-        name, entries = campaign_entries(campaign)
+        from MTS_Management.campaign import saved_campaign_entries
+        name, entries = saved_campaign_entries(campaign)
         expected = {c.config_hash for c, _ in entries}
-        unexpected = {r.config.config_hash for r in runs} - expected
-        if unexpected or any(r.manifest["campaign"] != name for r in runs):
+        if any(run.config.config_hash not in expected or run.manifest["campaign"] != name
+               for run in runs):
             raise ValueError("Data root contains runs outside the requested campaign")
-    summaries = [timing_summary(run) for run in runs]
-    eligible = [run for run, row in zip(runs, summaries) if row["eligible"]]
+    summaries, eligible, warnings = [], [], []
+    for run in runs:
+        try:
+            summary = timing_summary(run)
+        except (ValueError, KeyError, OSError, csv.Error) as error:
+            warnings.append(f"Excluded {run.folder.name}: {error}")
+            continue
+        summaries.append(summary)
+        if summary["eligible"]:
+            eligible.append(run)
     if eligible:
         # A thread comparison must not silently vary other physical/solver settings.
         varied = {"rows", "cols", "nrThreads", "seed", "preconditioner", "reconnectionMethod"}
@@ -114,7 +121,8 @@ def summarize(root, *, campaign=None):
                  if expected is not None else None,
                  eligible=sum(row["eligible"] for row in summaries),
                  partial=sum(row["status"] == "partial" for row in summaries),
-                 diagnostic=sum(row["diagnostic"] for row in summaries))
+                 diagnostic=sum(row["diagnostic"] for row in summaries),
+                 invalid=len(warnings), warnings=warnings)
     return summaries, audit
 
 
